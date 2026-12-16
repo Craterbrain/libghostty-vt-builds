@@ -1,0 +1,123 @@
+name: Build libghostty-vt
+
+# Daily: if Ghostty has published a libghostty-vt release (tag vt-X.Y.Z) that this repo has no release for yet, build
+# it from the signed source tarballs (build-libghostty.sh), prove it works, and publish it as release vX.Y.Z.
+# Run by hand with a version to (re)build that one.
+on:
+  schedule:
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "libghostty-vt version to build (e.g. 1.1.0); empty = the newest release"
+        required: false
+      force:
+        description: "Rebuild even if the release already exists"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pick the version
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          v="${INPUT_VERSION:-}"
+          if [ -z "$v" ]; then
+            v=$(git ls-remote --tags --refs https://github.com/ghostty-org/ghostty.git 'refs/tags/vt-*' \
+                | sed 's|.*refs/tags/vt-||' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" >/dev/null 2>&1 && [ "$FORCE" != "true" ]; then
+            echo "Release v$v already exists; nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Tools (minisign, Zig as the release requires)
+        if: steps.v.outputs.skip == 'false'
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq minisign
+          mkdir -p out/.cache
+          base="https://release.files.ghostty.org/libghostty-vt/$VERSION"
+          curl -fsSL -o "out/.cache/libghostty-vt-$VERSION.tar.gz" "$base/libghostty-vt-$VERSION.tar.gz"
+          need=$(tar -xzOf "out/.cache/libghostty-vt-$VERSION.tar.gz" "libghostty-vt-$VERSION/build.zig.zon" \
+                 | grep -o 'minimum_zig_version = "[^"]*"' | cut -d'"' -f2)
+          echo "libghostty-vt $VERSION needs Zig $need"
+          python3 - "$need" <<'PY'
+          import json, sys, urllib.request, hashlib, tarfile, os
+          need = sys.argv[1]
+          idx = json.load(urllib.request.urlopen("https://ziglang.org/download/index.json"))
+          rel = idx[need]["x86_64-linux"]
+          data = urllib.request.urlopen(rel["tarball"]).read()
+          assert hashlib.sha256(data).hexdigest() == rel["shasum"], "Zig tarball checksum mismatch"
+          open("/tmp/zig.tar.xz", "wb").write(data)
+          PY
+          mkdir -p "$HOME/zig" && tar -xJf /tmp/zig.tar.xz -C "$HOME/zig" --strip-components=1
+          echo "$HOME/zig" >> "$GITHUB_PATH"
+
+      - name: Build (signed source, Android arm64-v8a + x86_64, Linux x86_64)
+        if: steps.v.outputs.skip == 'false'
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          zig version
+          ./build-libghostty.sh "$VERSION"
+
+      - name: Prove it (red "hi", snapshot round trip; Android binaries link)
+        if: steps.v.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          cc -O2 -Iout/include test/vt_proof.c out/pc/libghostty-vt.a -lm -lpthread -o vt_proof
+          ./vt_proof red-hi
+          ./vt_proof make-snapshot sample.snap | tee make.txt
+          ./vt_proof check-snapshot sample.snap | tee check.txt
+          [ "$(grep -o 'signature [0-9a-f]*' make.txt)" = "$(grep -o 'signature [0-9a-f]*' check.txt)" ]
+          tc="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$tc/aarch64-linux-android24-clang" -O2 -Iout/include test/vt_proof.c out/lib/arm64-v8a/libghostty-vt.a -o /tmp/p-arm64
+          "$tc/x86_64-linux-android24-clang" -O2 -Iout/include test/vt_proof.c out/lib/x86_64/libghostty-vt.a -o /tmp/p-x86_64
+
+      - name: Package and publish release v${{ steps.v.outputs.version }}
+        if: steps.v.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd out
+          mkdir -p dist
+          tar -czf "dist/libghostty-vt-$VERSION-android.tar.gz" lib include VERSION LICENSE-ghostty
+          tar -czf "dist/libghostty-vt-$VERSION-linux-x86_64.tar.gz" pc include VERSION LICENSE-ghostty
+          cp VERSION "dist/libghostty-vt-$VERSION-BUILDINFO.txt"
+          (cd dist && sha256sum * > SHA256SUMS)
+          cat > notes.md <<EOF
+          libghostty-vt **$VERSION**, built from Ghostty's signed source tarballs (\`vt-$VERSION\`), unmodified.
+
+          - \`-android.tar.gz\`: \`lib/arm64-v8a\` and \`lib/x86_64\` (shared, 16 KB pages, and static), plus \`include/\`
+          - \`-linux-x86_64.tar.gz\`: \`pc/\` (shared and static), plus \`include/\`
+
+          Checks run: red "hi" and a snapshot round trip on Linux; the Android builds link.
+
+          \`\`\`
+          $(cat VERSION)
+          \`\`\`
+          EOF
+          gh release delete "v$VERSION" --yes 2>/dev/null || true
+          gh release create "v$VERSION" dist/* --title "libghostty-vt $VERSION" --notes-file notes.md
